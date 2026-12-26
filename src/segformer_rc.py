@@ -82,7 +82,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = args.model
 
 HARD_DIR = REPO_ROOT / "img" / "hard"
-DATA_ROOT = SETTLEMENTS if args.target else REPO_ROOT / "labelled" / "batch1"
+DATA_ROOT = SETTLEMENTS if args.target else REPO_ROOT / "labelled" / "roads"
 TARGET = args.target or args.masks_dir.removeprefix("masks_")
 BEST_METRIC = {"built-up-area": "area_error", "huts": "hut_f1"}.get(
     args.target, "mean_accuracy"

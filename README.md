@@ -63,9 +63,11 @@ Avoid `--invert-mask` for analysis; it also inverts the probability PNGs.
 
 ### Data and validation
 
-- Roads use `labelled/batch1/images` and the matching `masks_unmetalled` or
-  `masks_metalled` directory. Only here does a missing mask mean background.
-- Supply `labelled/built-up-area/` separately on each host. Keep `built_only`,
+- Both road classes share `labelled/roads/images/` (1,141 tiles). The masks are in
+  `labelled/roads/masks_unmetalled/` (118 positives) and
+  `labelled/roads/masks_metalled/` (71 positives). Only for roads does a missing
+  mask mean background.
+- Under `labelled/built-up-area/`, keep `built_only`,
   `built_only_nulls`, `hut_only`, and `hut_only_nulls` intact. Each has `images/`
   and `masks/` with same-name 256×256 PNG pairs; `_nulls` folders also have
   `null_tiles.txt`. Missing pairs, nonempty null masks, empty positives, and
