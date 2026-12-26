@@ -23,11 +23,11 @@ import torch
 from PIL import Image
 from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 
-# Choose which fine-tuned model to use, m1 or m2
+# Retain the original unmetalled model as the default for inference.sh.
 MODEL_DIR = "./results/segformer-b3-weighted_ce-with_aug-cwo6/final_best_model"
 
-INPUT_ROOT = f"./india_tiles-vm/14"
-OUTPUT_ROOT = f"./india_tiles_inference-mv-{MODEL}/14"
+INPUT_ROOT = "./india_tiles-vm/14"
+OUTPUT_ROOT = "./india_tiles-vm-inference-b3/14"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
         "--model-dir",
         type=Path,
         default=MODEL_DIR,
-        help=f"Folder with the transformers checkpoints for the model weights (default: {MODEL})",
+        help=f"Folder with the transformers checkpoints for the model weights (default: {MODEL_DIR})",
     )
     parser.add_argument(
         "--input-root",
@@ -182,7 +182,7 @@ image_paths = list(iter_image_files(input_root))
 if not image_paths:
     raise FileNotFoundError(f"No images found under: {input_root}")
 
-print(f"Using model choice: {MODEL}")
+
 print(f"Model directory: {model_dir}")
 print(f"Device: {device}")
 print(f"Found {len(image_paths)} image(s) under {input_root}")

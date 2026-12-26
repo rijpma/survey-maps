@@ -4,7 +4,7 @@
 # dependencies = [
 #   "accelerate>=1.12.0",
 #   "datasets>=4.4.2",
-#   "evaluate>=0.4.6",
+#   "scipy>=1.15.3",
 #   "numpy>=2.0.0",
 #   "pillow>=12.0.0",
 #   "scikit-learn>=1.7.2",
@@ -19,21 +19,25 @@ import json
 import random
 import string
 from pathlib import Path
-
-import evaluate
+from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 import torch.nn.functional as F
-from datasets import Dataset, DatasetDict
+from datasets import Dataset
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 from sklearn.model_selection import train_test_split
 from transformers import (
+    SegformerConfig,
     SegformerForSemanticSegmentation,
     SegformerImageProcessor,
     Trainer,
     TrainerCallback,
     TrainingArguments,
+    set_seed,
 )
+
+from map_data import FOLDERS, SETTLEMENTS, SPLIT, settlement_split
+from map_metrics import segmentation_metrics
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--train-on-cpu", action="store_true")  # = default false
@@ -42,7 +46,11 @@ parser.add_argument(
     "--skip-augmentations", dest="skip_augmentations", action="store_true"
 )
 parser.add_argument("--model", type=str, default="nvidia/mit-b1")
-parser.add_argument("--masks-dir", type=str, default="masks_unmetalled")
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--masks-dir", default="masks_unmetalled")
+source.add_argument(
+    "--target", choices=FOLDERS, help="Strict paired settlement dataset"
+)
 parser.add_argument("--output-dir", type=str, default="segformer-dry-run")
 parser.add_argument("--num-epochs", type=int, default=20)
 parser.add_argument("--bw-probability", type=float, default=0.08)
@@ -68,19 +76,30 @@ print("CUDA available:", torch.cuda.is_available())
 print("MPS available:", torch.backends.mps.is_available())
 if torch.cuda.is_available():
     print("GPU:", torch.cuda.get_device_name(0))
-elif torch.backends.mps.is_available():
-    print("MPS detected, but training keps on CPU to avoid MPS SegFormer issues.")
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = args.model
 
 HARD_DIR = REPO_ROOT / "img" / "hard"
-DATA_ROOT = REPO_ROOT / "labelled" / "batch1"
-IMAGES_DIR = DATA_ROOT / "images"
-MASKS_DIR = DATA_ROOT / args.masks_dir
+DATA_ROOT = SETTLEMENTS if args.target else REPO_ROOT / "labelled" / "batch1"
+TARGET = args.target or args.masks_dir.removeprefix("masks_")
+BEST_METRIC = {"built-up-area": "area_error", "huts": "hut_f1"}.get(
+    args.target, "mean_accuracy"
+)
 
 OUTPUT_DIR = REPO_ROOT / "results" / args.output_dir
+if args.smoke_test:
+    scratch = TemporaryDirectory()
+    OUTPUT_DIR = Path(scratch.name)
+elif (
+    OUTPUT_DIR.exists()
+    and any(OUTPUT_DIR.iterdir())
+    and not args.resume_from_checkpoint
+):
+    parser.error(
+        f"Refusing to overwrite {OUTPUT_DIR}; choose a new --output-dir or resume"
+    )
 GENERATED_MASKS_DIR = OUTPUT_DIR / "generated_masks"
 PREVIEW_DIR = OUTPUT_DIR / "previews"
 PREDICTION_DIR = OUTPUT_DIR / "prediction_samples"
@@ -88,28 +107,10 @@ LOG_PATH = OUTPUT_DIR / "training.log"
 EVAL_LOG_PATH = OUTPUT_DIR / "eval_results.jsonl"
 FINAL_MODEL_PATH = OUTPUT_DIR / "final_best_model"
 
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-GENERATED_MASKS_DIR.mkdir(parents=True, exist_ok=True)
-PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-PREDICTION_DIR.mkdir(parents=True, exist_ok=True)
-
-PREVIEW_IMAGE_NAMES = [
-    "7401_lat_17.11979_lon_76.02539.png",
-    "7028_lat_24.76678_lon_95.29541.png",
-]
-
-POSITIVE_IMAGE_NAMES = [
-    "6908_lat_27.13737_lon_80.41992.png",
-    "6968_lat_25.95804_lon_79.40918.png",
-    "6815_lat_28.94086_lon_78.99170.png",
-    "6962_lat_26.07652_lon_81.18896.png",
-    "6962_lat_26.07652_lon_81.18896.png",
-]
-
-
-IMAGE_SIZE = 512  #  switch to 384 for b2?
+IMAGE_SIZE = 512
 TEST_SIZE = 0.2
 SEED = 42
+set_seed(SEED)
 
 NUM_EPOCHS = args.num_epochs
 TRAIN_BATCH_SIZE = 8  # switch to 4 for b2?
@@ -137,13 +138,14 @@ TEXT_MIN_LENGTH = 3
 TEXT_MAX_LENGTH = 12
 
 
-id2label = {0: "background", 1: "object"}
+id2label = {0: "background", 1: TARGET}
 label2id = {v: k for k, v in id2label.items()}
 
-TRAIN_ON_CPU = args.train_on_cpu
+TRAIN_ON_CPU = args.train_on_cpu or args.smoke_test
 SMOKE_TEST_ONLY = args.smoke_test
 RESUME_FROM_CHECKPOINT = args.resume_from_checkpoint
 
+print("Target:", TARGET, "| Select by:", BEST_METRIC)
 print("Checkpoint:", CHECKPOINT)
 print("Output dir:", str(OUTPUT_DIR))
 print("Data root:", str(DATA_ROOT))
@@ -165,14 +167,6 @@ print("Smoke test only:", SMOKE_TEST_ONLY)
 print("Resume from checkpoint:", RESUME_FROM_CHECKPOINT)
 
 
-if not IMAGES_DIR.exists() or not MASKS_DIR.exists():
-    raise FileNotFoundError(f"Expected local dataset under {DATA_ROOT}")
-
-print("Using local data in:", DATA_ROOT)
-print("Available images:", len(list(IMAGES_DIR.glob("*.png"))))
-print("Available masks:", len(list(MASKS_DIR.glob("*.png"))))
-
-
 def normalize_mask_array(mask):
     mask_np = np.asarray(mask)
     if mask_np.ndim == 3:
@@ -190,64 +184,62 @@ def make_empty_mask_like(image_path):
     return Image.fromarray(np.zeros((height, width), dtype=np.uint8), mode="L")
 
 
-records = []
-positive_count = 0
-negative_count = 0
-
-# make empty mask when no mask file exist
-for image_path in sorted(IMAGES_DIR.glob("*.png")):
-    mask_path = MASKS_DIR / image_path.name
-
-    if mask_path.exists():
-        normalized_mask = normalize_mask(Image.open(mask_path))
-        generated_mask_path = GENERATED_MASKS_DIR / image_path.name
-        normalized_mask.save(generated_mask_path)
-        final_mask_path = generated_mask_path
-        positive_count += 1
-    else:
-        empty_mask = make_empty_mask_like(image_path)
-        generated_mask_path = GENERATED_MASKS_DIR / image_path.name
-        empty_mask.save(generated_mask_path)
-        final_mask_path = generated_mask_path
-        negative_count += 1
-
-    records.append(
-        {
-            "image_path": str(image_path),
-            "mask_path": str(final_mask_path),
-            "has_object_mask": 1 if mask_path.exists() else 0,
-            "file_name": image_path.name,
-        }
+def road_split():
+    # Only the historical road corpus uses missing masks for reviewed negatives.
+    masks_dir = DATA_ROOT / args.masks_dir
+    if not masks_dir.is_dir() or not (DATA_ROOT / "images").is_dir():
+        raise FileNotFoundError(f"Expected road images and {masks_dir}")
+    GENERATED_MASKS_DIR.mkdir(parents=True, exist_ok=True)
+    records = []
+    for image_path in sorted((DATA_ROOT / "images").glob("*.png")):
+        mask = masks_dir / image_path.name
+        output = GENERATED_MASKS_DIR / image_path.name
+        if mask.exists():
+            normalize_mask(Image.open(mask)).save(output)
+        else:
+            make_empty_mask_like(image_path).save(output)
+        records.append(
+            dict(
+                image_path=str(image_path),
+                mask_path=str(output),
+                has_object_mask=int(mask.exists()),
+                file_name=image_path.name,
+            )
+        )
+    return train_test_split(
+        records,
+        test_size=TEST_SIZE,
+        random_state=SEED,
+        stratify=[r["has_object_mask"] for r in records],
     )
 
-print("Total records:", len(records))
-print("Positive images with masks:", positive_count)
-print("Negative images without masks:", negative_count)
-assert len(records) > 0
 
-
-indices = list(range(len(records)))
-stratify_labels = [r["has_object_mask"] for r in records]
-
-train_idx, test_idx = train_test_split(
-    indices,
-    test_size=TEST_SIZE,
-    random_state=SEED,
-    stratify=stratify_labels,
+train_records, validation_records = (
+    settlement_split(args.target) if args.target else road_split()
 )
-
-train_records = [records[i] for i in train_idx]
-test_records = [records[i] for i in test_idx]
-
-print("Train size:", len(train_records))
-print("Test size:", len(test_records))
-print("Train positives:", sum(r["has_object_mask"] for r in train_records))
-print("Test positives:", sum(r["has_object_mask"] for r in test_records))
+for fold, rows in [("train", train_records), ("validation", validation_records)]:
+    print(
+        f"{fold}: {len(rows)} tiles, {sum(r['has_object_mask'] for r in rows)} positive"
+    )
 
 
-train_ds = Dataset.from_list(train_records)
-test_ds = Dataset.from_list(test_records)
-raw_datasets = DatasetDict({"train": train_ds, "test": test_ds})
+def samples(rows, count):
+    positives = [row for row in rows if row["has_object_mask"]]
+    negatives = [row for row in rows if not row["has_object_mask"]]
+    return positives[:count] + negatives[:count]
+
+
+if SMOKE_TEST_ONLY:
+    validation_records = samples(validation_records, 1)
+
+# Trainer evaluates sequentially in dataset order. Keep the area weights aligned
+# with exactly those rows, including the reduced smoke-test validation set.
+latitudes = None
+if args.target == "built-up-area":
+    latitudes = [
+        float(row["file_name"].split("_lat_")[1].split("_lon_")[0])
+        for row in validation_records
+    ]
 
 
 def make_overlay(image, mask, *, alpha=1.0):
@@ -281,19 +273,8 @@ def write_triplet(destination_dir, image, mask, output_file_name):
     )
 
 
-def get_examples_by_name(records, file_names):
-    records_by_name = {record["file_name"]: record for record in records}
-    selected = []
-    for file_name in file_names:
-        example = records_by_name.get(file_name)
-        if example is None:
-            raise FileNotFoundError(f"Image {file_name} not found in dataset records")
-        selected.append(example)
-    return selected
-
-
 def write_transform_previews(records):
-    selected = get_examples_by_name(records, PREVIEW_IMAGE_NAMES)
+    selected = samples(records, 1)
 
     augmentation_showcases = [
         (
@@ -341,11 +322,15 @@ def write_transform_previews(records):
             )
 
 
-processor = SegformerImageProcessor.from_pretrained(
-    CHECKPOINT,
+processor_options = dict(
     do_resize=True,
     size={"height": IMAGE_SIZE, "width": IMAGE_SIZE},
     do_reduce_labels=False,
+)
+processor = (
+    SegformerImageProcessor(**processor_options)
+    if SMOKE_TEST_ONLY
+    else SegformerImageProcessor.from_pretrained(CHECKPOINT, **processor_options)
 )
 
 
@@ -575,11 +560,7 @@ def apply_map_augmentations(
     return out
 
 
-write_transform_previews(records)
-print("Saved transform previews to:", PREVIEW_DIR)
-
-
-def train_transforms(example_batch):
+def transforms(example_batch, *, augment=False):
     images = []
     labels = []
     for image_path, mask_path in zip(
@@ -589,7 +570,7 @@ def train_transforms(example_batch):
             {"image_path": image_path, "mask_path": mask_path}
         )
 
-        if not SKIP_AUGMENTATIONS:
+        if augment and not SKIP_AUGMENTATIONS:
             image = apply_map_augmentations(
                 image,
                 mask=mask_arr,
@@ -614,16 +595,48 @@ def train_transforms(example_batch):
     return inputs
 
 
-transformed_datasets = raw_datasets.with_transform(train_transforms)
-
-
-model = SegformerForSemanticSegmentation.from_pretrained(
-    CHECKPOINT,
-    num_labels=2,
-    id2label=id2label,
-    label2id=label2id,
-    ignore_mismatched_sizes=True,
+train_ds = Dataset.from_list(train_records).with_transform(
+    lambda batch: transforms(batch, augment=True)
 )
+validation_ds = Dataset.from_list(validation_records).with_transform(transforms)
+
+model_options = dict(num_labels=2, id2label=id2label, label2id=label2id)
+if SMOKE_TEST_ONLY:
+    # Exercise SegFormer and loss paths without network access or updates.
+    torch.set_num_threads(2)
+    model = SegformerForSemanticSegmentation(
+        SegformerConfig(
+            depths=[1, 1, 1, 1],
+            hidden_sizes=[8, 16, 20, 32],
+            decoder_hidden_size=16,
+            **model_options,
+        )
+    )
+else:
+    model = SegformerForSemanticSegmentation.from_pretrained(
+        CHECKPOINT,
+        ignore_mismatched_sizes=True,
+        **model_options,
+    )
+
+if not SMOKE_TEST_ONLY:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    config = {
+        **vars(args),
+        "target": TARGET,
+        "best_metric": BEST_METRIC,
+        "seed": SEED,
+        "image_size": IMAGE_SIZE,
+        "learning_rate": LEARNING_RATE,
+        "batch_size": TRAIN_BATCH_SIZE,
+    }
+    if args.target:
+        config.pop("masks_dir")
+        (OUTPUT_DIR / SPLIT.name).write_bytes(SPLIT.read_bytes())
+    (OUTPUT_DIR / "run.json").write_text(json.dumps(config, indent=2) + "\n")
+
+write_transform_previews(train_records)
+print("Saved transform previews to:", PREVIEW_DIR)
 
 trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 total_params = sum(p.numel() for p in model.parameters())
@@ -631,41 +644,23 @@ print(f"Trainable params: {trainable_params:,}")
 print(f"Total params: {total_params:,}")
 
 
-metric = evaluate.load("mean_iou")
-
-
 def compute_metrics(eval_pred):
     logits, labels = eval_pred
-    logits = torch.from_numpy(logits)
-    metrics = (
-        metric.compute(
-            predictions=F.interpolate(
-                logits,
-                size=labels.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-            .argmax(dim=1)
-            .cpu()
-            .numpy(),
-            references=labels,
-            num_labels=2,
-            ignore_index=255,
-            reduce_labels=False,
+    if args.target:
+        # Match inference at native resolution. The processor nearest-neighbour
+        # upscales the 256x256 settlement masks by exactly 2x.
+        labels = labels[:, ::2, ::2]
+    predictions = (
+        F.interpolate(
+            torch.from_numpy(logits).float(),
+            size=labels.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
         )
-        or {}
+        .argmax(dim=1)
+        .numpy()
     )
-
-    per_category_iou = metrics.get("per_category_iou")
-    if per_category_iou is None:
-        per_category_iou = [0.0, 0.0]
-
-    return {
-        "mean_iou": metrics.get("mean_iou", 0.0),
-        "mean_accuracy": metrics.get("mean_accuracy", 0.0),
-        "iou_background": float(per_category_iou[0]),
-        "iou_object": float(per_category_iou[1]),
-    }
+    return segmentation_metrics(predictions, labels, args.target, latitudes=latitudes)
 
 
 class ValidationLogger(TrainerCallback):
@@ -768,8 +763,8 @@ training_args = TrainingArguments(
     save_total_limit=2,
     remove_unused_columns=False,
     load_best_model_at_end=True,
-    metric_for_best_model="eval_mean_accuracy",
-    greater_is_better=True,
+    metric_for_best_model=f"eval_{BEST_METRIC}",
+    greater_is_better=BEST_METRIC != "area_error",
     dataloader_num_workers=0,
     report_to="none",
     fp16=(torch.cuda.is_available() and not TRAIN_ON_CPU),
@@ -783,8 +778,8 @@ training_args = TrainingArguments(
 trainer = WeightedLossTrainer(
     model=model,
     args=training_args,
-    train_dataset=transformed_datasets["train"],
-    eval_dataset=transformed_datasets["test"],
+    train_dataset=train_ds,
+    eval_dataset=validation_ds,
     compute_metrics=compute_metrics,
     callbacks=[ValidationLogger()],
     loss_name=LOSS_NAME,
@@ -796,29 +791,25 @@ trainer = WeightedLossTrainer(
 print(training_args)
 
 
+if SMOKE_TEST_ONLY:
+    with torch.no_grad():
+        train_batch = Dataset.from_list(samples(train_records, 1))[:]
+        loss = trainer.compute_loss(model, transforms(train_batch, augment=True))
+        metrics = trainer.evaluate()
+        if not torch.isfinite(loss) or not np.isfinite(metrics[f"eval_{BEST_METRIC}"]):
+            raise ValueError("Non-finite smoke test loss or metric")
+    scratch.cleanup()
+    print(f"Smoke test passed: {TARGET} (tiny CPU model, no training or saved weights)")
+    raise SystemExit(0)
+
 print("Starting training on device:", trainer.args.device)
-if SMOKE_TEST_ONLY:
-    train_result = None
-    train_result_payload = {"skipped_training": True}
-    print(json.dumps({"train_result": train_result_payload}, sort_keys=True))
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(
-            json.dumps({"train_result": train_result_payload}, sort_keys=True) + "\n"
-        )
-else:
-    train_result = trainer.train(resume_from_checkpoint=RESUME_FROM_CHECKPOINT)
-    train_result_payload = train_result.metrics
-    print(json.dumps({"train_result": train_result_payload}, sort_keys=True))
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(
-            json.dumps({"train_result": train_result_payload}, sort_keys=True) + "\n"
-        )
+train_result = trainer.train(resume_from_checkpoint=RESUME_FROM_CHECKPOINT)
+train_result_payload = train_result.metrics
+print(json.dumps({"train_result": train_result_payload}, sort_keys=True))
+with open(LOG_PATH, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"train_result": train_result_payload}, sort_keys=True) + "\n")
 
-
-if SMOKE_TEST_ONLY:
-    eval_metrics = {"skipped_eval": True}
-else:
-    eval_metrics = trainer.evaluate()
+eval_metrics = trainer.evaluate()
 print(json.dumps({"final_eval": eval_metrics}, sort_keys=True))
 with open(LOG_PATH, "a", encoding="utf-8") as f:
     f.write(json.dumps({"final_eval": eval_metrics}, sort_keys=True) + "\n")
@@ -836,7 +827,7 @@ with open(LOG_PATH, "a", encoding="utf-8") as f:
 
 PREDICTION_DIR.mkdir(parents=True, exist_ok=True)
 
-inference_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+inference_device = trainer.args.device
 model.to(inference_device)
 model.eval()
 
@@ -871,14 +862,13 @@ def save_prediction_triplet(example, destination_dir, prefix):
     )
 
 
-positive_examples = get_examples_by_name(records, POSITIVE_IMAGE_NAMES)
-for i, example in enumerate(positive_examples):
-    prefix = f"test_positive_{i:02d}_{Path(example['file_name']).stem}"
+for i, example in enumerate(samples(validation_records, 5)):
+    label = "positive" if example["has_object_mask"] else "null"
+    prefix = f"validation_{label}_{i:02d}_{Path(example['file_name']).stem}"
     save_prediction_triplet(example, PREDICTION_DIR, prefix)
 
-# negative examples as well? Usually this is fine.
-
-for hard_image_path in sorted(HARD_DIR.rglob("*.png")):
+# The historical hard examples have no settlement annotations.
+for hard_image_path in sorted(HARD_DIR.rglob("*.png")) if not args.target else []:
     implicit_label = hard_image_path.parent.name
     prefix = f"hard_{implicit_label}_{hard_image_path.stem}"
     hard_example = {
@@ -897,7 +887,7 @@ with open(LOG_PATH, "a", encoding="utf-8") as f:
     f.write(
         json.dumps(
             {
-                "preview_dir": str(PREDICTION_DIR),
+                "preview_dir": str(PREVIEW_DIR),
                 "prediction_dir": str(PREDICTION_DIR),
                 "hard_dir": str(HARD_DIR),
             },
