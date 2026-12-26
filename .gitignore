@@ -22,6 +22,8 @@ img/*
 india_tiles*
 notes
 old
+doc/*
+dat/*
 *results*
 *empty_masks*
 *checkpoint*
