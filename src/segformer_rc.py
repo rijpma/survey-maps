@@ -42,7 +42,7 @@ parser.add_argument(
     "--skip-augmentations", dest="skip_augmentations", action="store_true"
 )
 parser.add_argument("--model", type=str, default="nvidia/mit-b1")
-parser.add_argument("--masks-dir", type=str, default="unmetalled")
+parser.add_argument("--masks-dir", type=str, default="masks_unmetalled")
 parser.add_argument("--output-dir", type=str, default="segformer-dry-run")
 parser.add_argument("--num-epochs", type=int, default=20)
 parser.add_argument("--bw-probability", type=float, default=0.08)
